@@ -19,11 +19,14 @@ import org.geotools.api.filter.{Filter, Id}
 import org.geotools.util.factory.Hints
 import org.locationtech.geomesa.features.{FastSettableFeature, ScalaSimpleFeature}
 import org.locationtech.geomesa.index.geotools.{FastSettableFeatureWriter, GeoMesaFeatureWriter}
+import org.locationtech.geomesa.kafka.index.GeoPartitionScheme
 import org.locationtech.geomesa.kafka.utils.{GeoMessage, GeoMessageSerializer}
 import org.locationtech.geomesa.kafka.versions.RecordVersions
 import org.locationtech.geomesa.security.VisibilityChecker
+import org.locationtech.jts.geom.Geometry
 
 import java.io.Flushable
+import java.util.concurrent.{ConcurrentHashMap => JConcurrentHashMap}
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 
 trait KafkaFeatureWriter extends FastSettableFeatureWriter with Flushable {
@@ -42,7 +45,7 @@ object KafkaFeatureWriter {
 
   class AppendKafkaFeatureWriter(
       sft: SimpleFeatureType,
-      producer: KafkaFeatureProducer,
+      protected val producer: KafkaFeatureProducer,
       protected val serializer: GeoMessageSerializer,
       tags: Tags
     ) extends KafkaFeatureWriter with LazyLogging {
@@ -142,6 +145,73 @@ object KafkaFeatureWriter {
     abstract override def write(): Unit = {
       requireVisibilities(feature)
       super.write()
+    }
+  }
+
+  /**
+   * Mixin that routes ProducerRecords to geo-partitions based on feature geometry,
+   * and sends tombstones to old partitions when features cross boundaries.
+   */
+  trait GeoPartitionedWriter extends AppendKafkaFeatureWriter {
+
+    def geoPartitionScheme: GeoPartitionScheme
+
+    // Track the last known partition for each feature ID to detect boundary crossings
+    private val previousPartitions = new JConcurrentHashMap[String, Integer]()
+
+    abstract override def write(): Unit = {
+      val sf = GeoMesaFeatureWriter.featureWithFid(feature)
+      val geom = sf.getDefaultGeometry.asInstanceOf[Geometry]
+      if (geom != null) {
+        val kafkaPartition = geoPartitionScheme.partitionFor(geom)
+        val featureId = sf.getID
+
+        // Check for partition migration - send tombstone to old partition
+        val oldPartition = previousPartitions.put(featureId, Int.box(kafkaPartition))
+        if (oldPartition != null && oldPartition.intValue() != kafkaPartition) {
+          logger.debug(s"Feature $featureId migrated from partition $oldPartition to $kafkaPartition, sending tombstone")
+          val (key, value, headers) = serializer.serialize(GeoMessage.delete(featureId))
+          val tombstone = new ProducerRecord(topic, Int.box(oldPartition.intValue()), key, value)
+          headers.foreach { case (k, v) => RecordVersions.setHeader(tombstone, k, v) }
+          producer.send(tombstone)
+        }
+
+        // Send the Change message to the target partition
+        // We've handled the fid hints, remove them so that we don't serialize them
+        FeatureIdHints.foreach(sf.getUserData.remove)
+        logger.debug(s"Writing update to $topic:$kafkaPartition: $sf")
+        val (key, value, headers) = serializer.serialize(GeoMessage.change(sf))
+        val record = new ProducerRecord(topic, Int.box(kafkaPartition), key, value)
+        headers.foreach { case (k, v) => RecordVersions.setHeader(record, k, v) }
+        producer.send(record)
+      } else {
+        // Null geometry - fall through to default behavior
+        super.write()
+      }
+    }
+
+    abstract override def remove(): Unit = {
+      // Deletes should go to all partitions since we may not know which partition the feature is on
+      val id = GeoMesaFeatureWriter.featureWithFid(feature).getID
+      logger.debug(s"Writing delete to all partitions of $topic: $id")
+      val (key, value, headers) = serializer.serialize(GeoMessage.delete(id))
+      for (p <- 0 until geoPartitionScheme.numPartitions) {
+        val record = new ProducerRecord(topic, Int.box(p), key, value)
+        headers.foreach { case (k, v) => RecordVersions.setHeader(record, k, v) }
+        producer.send(record)
+      }
+      previousPartitions.remove(id)
+    }
+
+    abstract override def clear(): Unit = {
+      // Clears should go to all partitions
+      logger.debug(s"Writing clear to all partitions of $topic")
+      val (key, value, headers) = serializer.serialize(GeoMessage.clear())
+      for (p <- 0 until geoPartitionScheme.numPartitions) {
+        val record = new ProducerRecord(topic, Int.box(p), key, value)
+        headers.foreach { case (k, v) => RecordVersions.setHeader(record, k, v) }
+        producer.send(record)
+      }
     }
   }
 

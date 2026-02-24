@@ -219,7 +219,24 @@ object KafkaDataStoreFactory extends GeoMesaDataStoreInfo with LazyLogging {
 
       val executor = ExecutorTicker.lookupOpt(params)
 
-      IndexConfig(expiry, buckets, ssiTiers, cqEngine, lazyDeserialization, executor)
+      val geoPartition = if (GeoPartitionEnabled.lookup(params).booleanValue()) {
+        val schemeName = KafkaDataStoreParams.GeoPartitionScheme.lookup(params)
+        val options = Map(
+          "grid.x" -> GeoPartitionGridX.lookup(params).toString,
+          "grid.y" -> GeoPartitionGridY.lookup(params).toString,
+          "geohash.prefix" -> GeoPartitionGeohashPrefix.lookup(params).toString
+        )
+        val scheme = org.locationtech.geomesa.kafka.index.GeoPartitionScheme(schemeName, options)
+        val owned = GeoPartitionOwned.lookup(params).toLowerCase match {
+          case "all" => Set.empty[Int]
+          case s     => s.split(",").map(_.trim.toInt).toSet
+        }
+        Some(KafkaDataStore.GeoPartitionConfig(scheme, owned))
+      } else {
+        None
+      }
+
+      IndexConfig(expiry, buckets, ssiTiers, cqEngine, lazyDeserialization, executor, geoPartition)
     }
 
     val looseBBox = LooseBBox.lookup(params).booleanValue()

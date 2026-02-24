@@ -44,6 +44,8 @@ object KafkaFeatureCache extends LazyLogging {
   def apply(sft: SimpleFeatureType, config: IndexConfig, views: Seq[LayerView] = Seq.empty, tags: Tags = Tags.empty()): KafkaFeatureCache = {
     if (config.expiry == ImmediatelyExpireConfig) {
       new NoOpFeatureCache(views.map(v => KafkaFeatureCacheView.empty(v.viewSft)))
+    } else if (config.geoPartition.exists(_.scheme != null)) {
+      new GeoPartitionedKafkaFeatureCache(sft, config, views, tags)
     } else {
       new KafkaFeatureCacheImpl(sft, config, views, tags)
     }

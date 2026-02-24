@@ -305,6 +305,54 @@ object KafkaDataStoreParams extends SecurityParams with NamespaceParams {
   @deprecated("Use AuthsParam instead")
   val Authorizations: GeoMesaParam[String] = AuthsParam
 
+  val GeoPartitionEnabled =
+    new GeoMesaParam[java.lang.Boolean](
+      "kafka.partition.geo.enabled",
+      "Enable geographic partitioning of the Kafka feature cache",
+      default = Boolean.box(false),
+      readWrite = ReadWriteFlag.ReadWrite
+    )
+
+  val GeoPartitionScheme =
+    new GeoMesaParam[String](
+      "kafka.partition.geo.scheme",
+      "Geographic partition scheme: 'grid', 'geohash', or a fully-qualified class name",
+      default = "grid",
+      readWrite = ReadWriteFlag.ReadWrite
+    )
+
+  val GeoPartitionGridX =
+    new GeoMesaParam[Integer](
+      "kafka.partition.geo.grid.x",
+      "Number of columns in the geographic partition grid",
+      default = Int.box(4),
+      readWrite = ReadWriteFlag.ReadWrite
+    )
+
+  val GeoPartitionGridY =
+    new GeoMesaParam[Integer](
+      "kafka.partition.geo.grid.y",
+      "Number of rows in the geographic partition grid",
+      default = Int.box(2),
+      readWrite = ReadWriteFlag.ReadWrite
+    )
+
+  val GeoPartitionGeohashPrefix =
+    new GeoMesaParam[Integer](
+      "kafka.partition.geo.geohash.prefix",
+      "Geohash prefix length for geographic partitioning",
+      default = Int.box(3),
+      readWrite = ReadWriteFlag.ReadWrite
+    )
+
+  val GeoPartitionOwned =
+    new GeoMesaParam[String](
+      "kafka.partition.geo.owned",
+      "Comma-separated partition IDs this instance owns, or 'all' for all partitions",
+      default = "all",
+      readWrite = ReadWriteFlag.ReadWrite
+    )
+
   val ExecutorTicker =
     new GeoMesaParam[(ScheduledExecutorService, Ticker)](
       "kafka.cache.executor",

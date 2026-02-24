@@ -16,7 +16,7 @@ import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.geotools.api.filter.Filter
 import org.locationtech.geomesa.kafka.consumer.ThreadedConsumer
 import org.locationtech.geomesa.kafka.consumer.ThreadedConsumer.ConsumerErrorHandler
-import org.locationtech.geomesa.kafka.data.KafkaDataStore.ExpiryTimeConfig
+import org.locationtech.geomesa.kafka.data.KafkaDataStore.{ExpiryTimeConfig, GeoPartitionConfig}
 import org.locationtech.geomesa.kafka.index.KafkaFeatureCache
 import org.locationtech.geomesa.kafka.utils.GeoMessage.{Change, Clear, Delete}
 import org.locationtech.geomesa.kafka.utils.GeoMessageSerializer
@@ -106,6 +106,7 @@ object KafkaCacheLoader extends LazyLogging {
       initialLoad: Option[scala.concurrent.duration.Duration],
       initialLoadConfig: ExpiryTimeConfig,
       tags: Tags,
+      geoPartition: Option[GeoPartitionConfig] = None,
     ) extends ThreadedConsumer(consumers, frequency, offsetCommitInterval) with KafkaCacheLoader {
 
     import org.locationtech.geomesa.utils.geotools.RichSimpleFeatureType.RichSimpleFeatureType
@@ -123,13 +124,28 @@ object KafkaCacheLoader extends LazyLogging {
     private val initialLoader = initialLoad.map(readBack => new InitialLoader(readBack))
 
     def start(): Unit = {
-      initialLoader match {
+      import scala.collection.JavaConverters._
+
+      geoPartition match {
+        case Some(gp) =>
+          // Use explicit partition assignment for geo-partitioning
+          val owned = if (gp.ownedPartitions.isEmpty) gp.scheme.allPartitions.toSet else gp.ownedPartitions
+          val topicPartitions = owned.map(p => new TopicPartition(topic, p)).toSeq.asJava
+          consumers.foreach(_.assign(topicPartitions))
+          initialLoader match {
+            case None    => startConsumers()
+            case Some(l) => l.start()
+          }
+
         case None =>
-          consumers.foreach(KafkaConsumerVersions.subscribe(_, topic))
-          startConsumers()
-        case Some(loader) =>
-          consumers.foreach(KafkaConsumerVersions.subscribe(_, topic, loader))
-          loader.start()
+          initialLoader match {
+            case None =>
+              consumers.foreach(KafkaConsumerVersions.subscribe(_, topic))
+              startConsumers()
+            case Some(loader) =>
+              consumers.foreach(KafkaConsumerVersions.subscribe(_, topic, loader))
+              loader.start()
+          }
       }
     }
 

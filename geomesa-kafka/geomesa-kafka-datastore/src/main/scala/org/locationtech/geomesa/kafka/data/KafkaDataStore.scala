@@ -35,6 +35,7 @@ import org.locationtech.geomesa.kafka.data.KafkaCacheLoader.KafkaCacheLoaderImpl
 import org.locationtech.geomesa.kafka.data.KafkaDataStore.KafkaDataStoreConfig
 import org.locationtech.geomesa.kafka.data.KafkaFeatureWriter._
 import org.locationtech.geomesa.kafka.index._
+import org.locationtech.geomesa.kafka.index.GeoPartitionScheme
 import org.locationtech.geomesa.kafka.utils.GeoMessageProcessor.GeoMessageConsumer
 import org.locationtech.geomesa.kafka.utils.GeoMessageSerializer.{GeoMessagePartitioner, GeoMessageSerializerFactory}
 import org.locationtech.geomesa.kafka.utils.{GeoMessageProcessor, GeoMessageSerializer}
@@ -102,7 +103,8 @@ class KafkaDataStore(
         val readBack = config.consumers.readBack
         val expiry = config.indices.expiry
         val offsetCommitInterval = config.consumers.offsetCommitInterval
-        val loader = new KafkaCacheLoaderImpl(sft, cache, consumers, topic, frequency, offsetCommitInterval, serializer, readBack, expiry, tags)
+        val geoPartition = config.indices.geoPartition
+        val loader = new KafkaCacheLoaderImpl(sft, cache, consumers, topic, frequency, offsetCommitInterval, serializer, readBack, expiry, tags, geoPartition)
         try { loader.start() } catch {
           case NonFatal(e) =>
             CloseWithLogging(loader)
@@ -221,8 +223,9 @@ class KafkaDataStore(
           s"Topic [$topic] already exists - it may contain invalid data and/or not " +
               "match the expected topic configuration")
       } else {
+        val partitionCount = config.indices.geoPartition.map(_.scheme.numPartitions).getOrElse(config.topics.partitions)
         val newTopic =
-          new NewTopic(topic, config.topics.partitions, config.topics.replication.toShort)
+          new NewTopic(topic, partitionCount, config.topics.replication.toShort)
               .configs(KafkaDataStore.topicConfig(sft))
         admin.createTopics(Collections.singletonList(newTopic)).all().get
       }
@@ -304,11 +307,28 @@ class KafkaDataStore(
     val vis = sft.isVisibilityRequired
     val serializer = serialization.apply(sft)
     val tags = this.tags(sft.getTypeName)
-    val writer = filter match {
-      case None if vis    => new AppendKafkaFeatureWriter(sft, producer, serializer, tags) with RequiredVisibilityWriter
-      case None           => new AppendKafkaFeatureWriter(sft, producer, serializer, tags)
-      case Some(f) if vis => new ModifyKafkaFeatureWriter(sft, producer, serializer, tags, f) with RequiredVisibilityWriter
-      case Some(f)        => new ModifyKafkaFeatureWriter(sft, producer, serializer, tags, f)
+    val geoPartition = config.indices.geoPartition
+    val writer = (filter, vis, geoPartition) match {
+      case (None, true, Some(gp)) =>
+        new AppendKafkaFeatureWriter(sft, producer, serializer, tags) with GeoPartitionedWriter with RequiredVisibilityWriter {
+          override val geoPartitionScheme: GeoPartitionScheme = gp.scheme
+        }
+      case (None, false, Some(gp)) =>
+        new AppendKafkaFeatureWriter(sft, producer, serializer, tags) with GeoPartitionedWriter {
+          override val geoPartitionScheme: GeoPartitionScheme = gp.scheme
+        }
+      case (Some(f), true, Some(gp)) =>
+        new ModifyKafkaFeatureWriter(sft, producer, serializer, tags, f) with GeoPartitionedWriter with RequiredVisibilityWriter {
+          override val geoPartitionScheme: GeoPartitionScheme = gp.scheme
+        }
+      case (Some(f), false, Some(gp)) =>
+        new ModifyKafkaFeatureWriter(sft, producer, serializer, tags, f) with GeoPartitionedWriter {
+          override val geoPartitionScheme: GeoPartitionScheme = gp.scheme
+        }
+      case (None, true, None)  => new AppendKafkaFeatureWriter(sft, producer, serializer, tags) with RequiredVisibilityWriter
+      case (None, false, None) => new AppendKafkaFeatureWriter(sft, producer, serializer, tags)
+      case (Some(f), true, None)  => new ModifyKafkaFeatureWriter(sft, producer, serializer, tags, f) with RequiredVisibilityWriter
+      case (Some(f), false, None) => new ModifyKafkaFeatureWriter(sft, producer, serializer, tags, f)
     }
     if (config.clearOnStart && cleared.add(sft.getTypeName)) {
       writer.clear()
@@ -540,7 +560,13 @@ object KafkaDataStore extends LazyLogging {
       cqAttributes: Seq[(String, CQIndexType)],
       @deprecated("unused")
       lazyDeserialization: Boolean,
-      executor: Option[(ScheduledExecutorService, Ticker)]
+      executor: Option[(ScheduledExecutorService, Ticker)],
+      geoPartition: Option[GeoPartitionConfig] = None
+    )
+
+  case class GeoPartitionConfig(
+      scheme: GeoPartitionScheme,
+      ownedPartitions: Set[Int] // empty = all
     )
 
   case class IndexResolution(x: Int, y: Int)
